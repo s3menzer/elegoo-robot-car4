@@ -59,6 +59,18 @@ camera-to-router-patch: get-elegoo-software
 camera-to-router-unpatch: get-elegoo-software
     patch -Rd "{{elegoo_path_to_camera_code}}" < elegoo-patches/esp32-with-conn-to-router.patch
 
+# Configure the modern ESP32-S3 camera port.  The generated header is ignored
+# by git and contains the local router credentials.
+s3-camera-config:
+    @echo -n "Network SSID: "; \
+    read SSID; \
+    echo -n "Password: "; \
+    read PASSWORD; \
+    sed -e "s/\[ROUTER_SSID\]/${SSID}/" \
+        -e "s/\[ROUTER_PASSWORD\]/${PASSWORD}/" \
+        board-software/ESP32S3_ElegooCamera/CameraWebServer_AP.h.in > \
+        board-software/ESP32S3_ElegooCamera/CameraWebServer_AP.h
+
 # get the official ELEGOO software and patches it so that the robot connects to a router.
 config: main-patch camera-to-router-patch
     @echo -n "Network SSID: "; \

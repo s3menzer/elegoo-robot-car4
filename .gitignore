@@ -287,3 +287,5 @@ ELEGOO*
 *.lock
 
 # End of https://www.toptal.com/developers/gitignore/api/python,intellij+all,visualstudiocode
+.*/CameraWebServer_AP.h
+board-software/ESP32S3_ElegooCamera/CameraWebServer_AP.h

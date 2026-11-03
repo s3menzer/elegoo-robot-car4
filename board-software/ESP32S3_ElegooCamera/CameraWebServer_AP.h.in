@@ -1,0 +1,9 @@
+#pragma once
+#include <Arduino.h>
+#include <WiFi.h>
+
+#define ROUTER_SSID "[ROUTER_SSID]"
+#define ROUTER_PASSWORD "[ROUTER_PASSWORD]"
+
+static constexpr const char *ROBOT_WIFI_SSID = ROUTER_SSID;
+static constexpr const char *ROBOT_WIFI_PASSWORD = ROUTER_PASSWORD;

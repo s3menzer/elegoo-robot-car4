@@ -88,6 +88,23 @@ am providing here).**
 
 ## Uploading the ESP32 software 📤
 
+### ESP32-S3 port
+
+For an ESP32-S3, use the port in
+`board-software/ESP32S3_ElegooCamera`. It is based on the current
+Espressif `CameraWebServer` example and keeps the ELEGOO TCP protocol on port
+100, so it is compatible with `src/elegoo_robot_car4`.
+
+Run `just s3-camera-config`, then open
+`board-software/ESP32S3_ElegooCamera/ESP32S3_ElegooCamera.ino` in Arduino IDE.
+Select `ESP32S3 Dev Module`, `Huge APP (3MB No OTA/1MB SPIFFS)`, and the
+native USB/JTAG port. The sketch prints the acquired Wi-Fi IP address at
+115200 baud.
+
+The included camera GPIOs are the original ELEGOO WROVER wiring. Verify or
+replace them in `board-software/ESP32S3_ElegooCamera/camera_pins.h` for the
+actual S3 camera carrier.
+
 Open the `ESP32_CameraServer_AP_<version>.ino` sketch of with the `Arduino IDE`.
 Then, remove your `ESP32` module from the
 robot and connect it to your computer through a `USB-C` cable. Then follow these
@@ -280,6 +297,39 @@ from the root of the project.
 The `elegoo-smartcar-control` program has been developed like a video game,
 using a game engine to handle user inputs. Furthermore, `OpenCV` is used for
 acquiring and displaying the video stream acquired by the `ESP32` camera.
+
+### Person identity recognition
+
+YOLO detects the `person` class. To display names, put reference images in
+named subdirectories relative to the directory from which the controller is
+started:
+
+```text
+persons/
+├── Alice/
+│   ├── alice-1.jpg
+│   └── alice-2.jpg
+└── Bob/
+    └── bob-1.jpg
+```
+
+When person tracking is enabled from the `t` menu (choose `4` or `5`), every
+detected person crop is saved below `tmp/persons/`. The display label is the
+matching directory name, or `Unknown` if the similarity is below the
+threshold. The first run downloads the pretrained torchvision ResNet18
+embedding model.
+
+The locations and threshold can be changed with:
+
+```bash
+elegoo-smartcar-control --robot-ip elegoo-car.local \
+  --persons-dir persons \
+  --detections-dir tmp/persons \
+  --identity-threshold 0.72
+```
+
+This is image-based re-identification, not a security-grade face-recognition
+system. Use several varied reference images per person.
 
 **WARNING: Remember that in order to properly issue commands to the robot
 you have to maintain focus on the window showing the video stream.**
