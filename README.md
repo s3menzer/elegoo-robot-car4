@@ -354,6 +354,11 @@ Gamepad offers more degrees of freedom for the movement. I configured controls
 for the `XBOX 360` gamepad. Here below there is a summary of what you can
 do:
 
+The controller is opened through pygame-ce's SDL2 GameController API. Pair the
+Bluetooth controller with the host operating system before starting the
+program. SDL2 will automatically use its standard mapping; the program also
+keeps a raw-joystick fallback for unsupported controllers.
+
 - the left stick and the _cross-hats_ control the movement. While the
   _cross_hat_ allows only forward, backward and left-rigt rotations
   _on-the-spot_, the stick allows you to move the robot forward-left,
@@ -363,7 +368,7 @@ do:
 - the right trigger controls the speed of the robot. This is not possible
   with the keyboard at present.
 
-- the right stick controls the rotation of the robot's head.
+- the right stick horizontally controls the rotation of the camera head.
 
 - the `X` key resets the head position.
 

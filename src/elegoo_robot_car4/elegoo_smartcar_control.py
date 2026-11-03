@@ -3,6 +3,7 @@
 import argparse
 import functools as fun
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,7 @@ from ultralytics.engine.results import Results
 if __package__:
     from .__init__ import __version__
     from .car import Car
+    from .game_controller import GameControllerManager
     from .person_identity import PersonIdentityRecognizer
     from .person_follower import PersonFollower
 else:
@@ -26,13 +28,15 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from elegoo_robot_car4 import __version__
     from elegoo_robot_car4.car import Car
+    from elegoo_robot_car4.game_controller import GameControllerManager
     from elegoo_robot_car4.person_identity import PersonIdentityRecognizer
     from elegoo_robot_car4.person_follower import PersonFollower
 
 
 class GameEngine:
-    __joysticks: dict[int, pg.joystick.JoystickType]
-    __head_delta: int = 10
+    __controller_manager: GameControllerManager
+    __head_delta: int = 2
+    __head_command_period: float = 0.01
     # The original defaults were 50..200.  Triple the lower speed while
     # respecting the UNO/PWM maximum of 255.
     __min_speed: int = 150
@@ -61,6 +65,7 @@ class GameEngine:
 
     __person_follower: PersonFollower
     __run_person_follower: bool
+    __person_detection_enabled: bool
     __frame_number: int
     __vision_interval: int = 3
     __ground_check_period: float = 0.2
@@ -73,6 +78,7 @@ class GameEngine:
         persons_dir: str | Path = "persons",
         detections_dir: str | Path = "tmp/persons",
         identity_threshold: float = 0.72,
+        person_detection: bool = True,
     ):
         """
         Constructor.
@@ -85,13 +91,19 @@ class GameEngine:
             dry_run:    Set this to True for debugging purpose (no socket call
                         will be actually made).
         """
-        self.__joysticks = {}
+        self.__controller_manager = GameControllerManager()
         self.__dry_run = dry_run
+        self.__person_detection_enabled = person_detection
         self.__autonomous_mode = False
         self.__run_person_follower = False
         self.__frame_number = 0
         self.__last_ground_check = 0.0
         self.__far_from_ground = False
+        self.__last_head_command = 0.0
+        self.__vision_lock = threading.Lock()
+        self.__vision_stop = threading.Event()
+        self.__vision_thread: threading.Thread | None = None
+        self.__latest_display_frame: np.ndarray | None = None
         self.__car = Car(ip=robot_ip, log=log, dry_run=dry_run)
         self.__last_track_results = []
         self.__identity_cache: dict[int, tuple[str, float]] = {}
@@ -106,27 +118,31 @@ class GameEngine:
         )
         self.__display = pg.display.set_mode(display_size)
         pg.display.set_caption("Elegoo Smart Robot Car v4.0 controller")
-        try:
-            self.__identity = PersonIdentityRecognizer(
-                persons_dir=persons_dir, threshold=identity_threshold
-            )
-        except Exception as error:
-            # Identity recognition must not prevent the driving GUI from
-            # starting (for example while model weights are being downloaded).
-            if log:
-                print(f"Person identity recognition disabled: {error}")
-            self.__identity = PersonIdentityRecognizer(
-                persons_dir=Path("__no_person_references__")
-            )
+        self.__identity = None
+        if person_detection:
+            try:
+                self.__identity = PersonIdentityRecognizer(
+                    persons_dir=persons_dir, threshold=identity_threshold
+                )
+            except Exception as error:
+                # Identity recognition must not prevent the driving GUI from
+                # starting (for example while model weights are downloading).
+                if log:
+                    print(f"Person identity recognition disabled: {error}")
+                self.__identity = PersonIdentityRecognizer(
+                    persons_dir=Path("__no_person_references__")
+                )
         self.__detections_dir = Path(detections_dir)
         self.__detections_dir.mkdir(parents=True, exist_ok=True)
         self.__detection_number = 0
         if log:
-            if self.__identity.enabled:
+            if self.__identity is not None and self.__identity.enabled:
                 print(
                     f"Loaded person identities from {Path(persons_dir)}: "
                     "reference images loaded."
                 )
+            elif not person_detection:
+                print("Person detection disabled for fast startup.")
             else:
                 print(
                     f"No person reference data found in {Path(persons_dir)}; "
@@ -134,10 +150,17 @@ class GameEngine:
                 )
         # Start in the equivalent of terminal-menu option 4:
         # visualize/identify people, but do not autonomously drive.
-        if not dry_run:
+        if not dry_run and person_detection:
             self.__car.toggle_vision_tracking()
             if log:
                 print("Person detection enabled (option 4).")
+        if not dry_run:
+            self.__vision_thread = threading.Thread(
+                target=self.__vision_worker,
+                name="robot-camera",
+                daemon=True,
+            )
+            self.__vision_thread.start()
         self.__delta_speed = self.__max_speed - self.__min_speed
 
     def __enter__(self):
@@ -149,11 +172,28 @@ class GameEngine:
     def __display_new_frame(self) -> None:
         if self.__dry_run:
             return
-        frame = self.__car.capture()
-        frame = self.__process_frame(frame)
+        with self.__vision_lock:
+            frame = self.__latest_display_frame
+        if frame is None:
+            return
         # blit it to the display surface.  simple!
         pg.surfarray.blit_array(self.__display, frame)
         pg.display.update()
+
+    def __vision_worker(self) -> None:
+        """Capture and run vision outside the responsive SDL event loop."""
+        while not self.__vision_stop.is_set():
+            try:
+                raw_frame = self.__car.capture()
+                display_frame = self.__process_frame(raw_frame)
+                with self.__vision_lock:
+                    self.__latest_display_frame = display_frame
+            except Exception as error:
+                if self.__car.log:
+                    print(f"Camera/vision error: {error}")
+                # Avoid a tight retry loop while the ESP32 is rebooting or
+                # reconnecting to Wi-Fi.
+                self.__vision_stop.wait(0.25)
 
     def __process_frame(self, frame: np.ndarray) -> np.ndarray:
         if self.__car.vision_tracking_is_on:
@@ -202,20 +242,45 @@ class GameEngine:
                         name, similarity = self.__identity_cache[cache_key]
                     color = (0, 255, 0) if name != "Unknown" else (0, 215, 255)
                     confidence = float(box.conf[0])
-                    label = f"{name} ({confidence:.2f})"
-                    if name != "Unknown":
-                        label += f" id:{similarity:.2f}"
                     cv.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-                    cv.putText(
-                        frame,
-                        label,
-                        (x1, max(20, y1 - 8)),
-                        cv.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        color,
-                        2,
-                        cv.LINE_AA,
+                    # Draw identity and confidence on separate lines so the
+                    # name cannot run into the YOLO/identity percentages.
+                    label_lines = [
+                        name,
+                        f"detection: {confidence:.0%}",
+                    ]
+                    if name != "Unknown":
+                        label_lines.append(f"identity: {similarity:.0%}")
+                    line_height = 18
+                    text_top = max(
+                        line_height,
+                        y1 - line_height * len(label_lines) - 4,
                     )
+                    for line_index, label in enumerate(label_lines):
+                        baseline = text_top + (line_index + 1) * line_height
+                        (text_width, text_height), _ = cv.getTextSize(
+                            label,
+                            cv.FONT_HERSHEY_SIMPLEX,
+                            0.48,
+                            1,
+                        )
+                        cv.rectangle(
+                            frame,
+                            (x1, baseline - text_height - 4),
+                            (x1 + text_width + 6, baseline + 2),
+                            (0, 0, 0),
+                            cv.FILLED,
+                        )
+                        cv.putText(
+                            frame,
+                            label,
+                            (x1 + 3, baseline - 2),
+                            cv.FONT_HERSHEY_SIMPLEX,
+                            0.48,
+                            color,
+                            1,
+                            cv.LINE_AA,
+                        )
         else:
             self.__last_track_results = []
         # Returned frame must be ready to be consumed by pygame
@@ -234,14 +299,20 @@ class GameEngine:
                 break
 
             now = time.monotonic()
-            if now - self.__last_ground_check >= self.__ground_check_period:
-                self.__far_from_ground = self.__car.is_far_from_the_ground()
-                self.__last_ground_check = now
-            if self.__far_from_ground:
-                self.__car.stop()
-                continue
+            # Ground-sensor requests are blocking TCP operations. Do not let
+            # them stall interactive keyboard/controller input; use the
+            # safety check only for autonomous modes.
+            if self.__autonomous_mode:
+                if now - self.__last_ground_check >= self.__ground_check_period:
+                    self.__far_from_ground = self.__car.is_far_from_the_ground()
+                    self.__last_ground_check = now
+                if self.__far_from_ground:
+                    self.__car.stop()
+                    continue
+            else:
+                self.__far_from_ground = False
 
-            joystick_buttons = self.__detect_relevant_events(events)
+            self.__controller_manager.handle_events(events)
 
             keyboard_player_actions = self.__handle_keyboard_player_actions()
             if keyboard_player_actions["command_received"] == "finish":
@@ -249,9 +320,7 @@ class GameEngine:
 
             move_command_received = keyboard_player_actions[
                 "command_received"
-            ] == "movement" or self.__handle_controller_player_actions(
-                joystick_buttons
-            )
+            ] == "movement" or self.__handle_controller_player_actions()
 
             if not self.__autonomous_mode:
                 if not move_command_received:
@@ -262,25 +331,12 @@ class GameEngine:
                 self.__handle_terminal_input()
 
             if self.__run_person_follower:
-                self.__person_follower.follow(self.__last_track_results)
+                with self.__vision_lock:
+                    track_results = self.__last_track_results
+                self.__person_follower.follow(track_results)
 
-    def __detect_relevant_events(self, events: list[pg.Event]) -> list[int]:
-        joystick_buttons = []
-        for e in events:
-            # Handle hotplugging
-            if e.type == pg.JOYDEVICEADDED:
-                # This event will be generated for every joystick when the
-                # program starts, filling up the list without needing to
-                # create them manually.
-                joy = pg.joystick.Joystick(e.device_index)
-                self.__joysticks[joy.get_instance_id()] = joy
-
-            if e.type == pg.JOYDEVICEREMOVED:
-                del self.__joysticks[e.instance_id]
-
-            if e.type == pg.JOYBUTTONDOWN:
-                joystick_buttons += [e.button]
-        return joystick_buttons
+            # Keep SDL responsive without busy-spinning the control loop.
+            pg.time.wait(5)
 
     def __handle_keyboard_player_actions(self) -> dict[str, int | str | None]:
         retval: dict[str, int | str | None] = {
@@ -303,90 +359,84 @@ class GameEngine:
                     break
         return retval
 
-    def __handle_controller_player_actions(self, buttons: list[int]) -> bool:
+    def __handle_controller_player_actions(self) -> bool:
         command_received = False
-        for stick in self.__joysticks.values():
-            lr_axis = stick.get_axis(0)
-            fb_axis = stick.get_axis(1)
-            head_axis = stick.get_axis(3)
-            num_hats = stick.get_numhats()
-            hat = stick.get_hat(0) if num_hats > 0 else None
-            # Use right trigger for tuning speed
-            speed_axis = 0.5 * (
-                stick.get_axis(5) + 1.0
-            )  # Now this is a number in [0,1]
-            cur_speed = round(
-                np.clip(
-                    self.__min_speed + speed_axis * self.__delta_speed,
-                    a_min=0,
-                    a_max=255,
+        for state in self.__controller_manager.states():
+                lr_axis = state.left_right
+                fb_axis = state.forward_back
+                head_axis = state.head
+                speed_axis = float(np.clip(state.speed, 0, 1))
+                cur_speed = round(
+                    np.clip(
+                        self.__min_speed + speed_axis * self.__delta_speed,
+                        a_min=0,
+                        a_max=255,
+                    )
                 )
-            )
-
-            reset_head_pos = 2 in buttons  # 2 is the X button
-            move_command_received = (
-                abs(lr_axis) > 0.2
-                or abs(fb_axis) > 0.2
-                or abs(head_axis) > 0.2
-                or reset_head_pos
-                or (num_hats > 0 and (hat[0] != 0 or hat[1] != 0))
-            )
-
-            if not move_command_received:
-                return move_command_received
-
-            if head_axis < -self.__axis_thr:
-                self.__car.turn_head(self.__head_delta, lazy=True)
-                return move_command_received
-            if head_axis > self.__axis_thr:
-                self.__car.turn_head(-self.__head_delta, lazy=True)
-                return move_command_received
-            if reset_head_pos:
-                self.__car.set_head_angle(lazy=True)
-                return move_command_received
-
-            if num_hats > 0:
-                if hat[0] < 0:
-                    self.__car.left(
-                        speed=min(cur_speed, self.__turn_speed), lazy=True
-                    )
-                    return move_command_received
-                if hat[0] > 0:
-                    self.__car.right(
-                        speed=min(cur_speed, self.__turn_speed), lazy=True
-                    )
-                    return move_command_received
-                if hat[1] > 0:
+                turn_speed = min(cur_speed, self.__turn_speed)
+                dpad_left = state.dpad_left
+                dpad_right = state.dpad_right
+                dpad_up = state.dpad_up
+                dpad_down = state.dpad_down
+                reset_head_pos = state.reset_head
+                move_received = (
+                    abs(lr_axis) > self.__small_axis_thr
+                    or abs(fb_axis) > self.__small_axis_thr
+                    or abs(head_axis) > self.__small_axis_thr
+                    or reset_head_pos
+                    or dpad_left
+                    or dpad_right
+                    or dpad_up
+                    or dpad_down
+                )
+                if not move_received:
+                    continue
+                command_received = True
+                if abs(head_axis) > self.__axis_thr:
+                    self.__queue_head_turn(head_axis)
+                elif reset_head_pos:
+                    self.__car.set_head_angle(lazy=True)
+                elif dpad_left:
+                    self.__car.left(speed=turn_speed, lazy=True)
+                elif dpad_right:
+                    self.__car.right(speed=turn_speed, lazy=True)
+                elif dpad_up:
                     self.__car.forward(speed=cur_speed, lazy=True)
-                    return move_command_received
-                if hat[1] < 0:
+                elif dpad_down:
                     self.__car.backward(speed=cur_speed, lazy=True)
-                    return move_command_received
-
-            if abs(lr_axis) < self.__small_axis_thr:
-                if fb_axis > self.__axis_thr:
-                    self.__car.backward(speed=cur_speed, lazy=True)
-                elif fb_axis < -self.__axis_thr:
-                    self.__car.forward(speed=cur_speed, lazy=True)
-                return move_command_received
-
-            if fb_axis > 0:
-                if lr_axis < 0:
-                    self.__car.backward_left(speed=cur_speed, lazy=True)
-                elif lr_axis > 0:
-                    self.__car.backward_right(speed=cur_speed, lazy=True)
-                return move_command_received
-
-            if fb_axis < 0:
-                if lr_axis < 0:
-                    self.__car.forward_left(speed=cur_speed, lazy=True)
-                elif lr_axis > 0:
-                    self.__car.forward_right(speed=cur_speed, lazy=True)
-                return move_command_received
-
-            command_received |= move_command_received
-
+                elif abs(lr_axis) < self.__small_axis_thr:
+                    if fb_axis > self.__axis_thr:
+                        self.__car.backward(speed=cur_speed, lazy=True)
+                    elif fb_axis < -self.__axis_thr:
+                        self.__car.forward(speed=cur_speed, lazy=True)
+                elif fb_axis > 0:
+                    if lr_axis < 0:
+                        self.__car.backward_left(speed=cur_speed, lazy=True)
+                    else:
+                        self.__car.backward_right(speed=cur_speed, lazy=True)
+                elif fb_axis < 0:
+                    if lr_axis < 0:
+                        self.__car.forward_left(speed=cur_speed, lazy=True)
+                    else:
+                        self.__car.forward_right(speed=cur_speed, lazy=True)
         return command_received
+
+    def __queue_head_turn(self, axis: float) -> None:
+        """Turn the servo at a bounded rate for smooth stick control."""
+        now = time.monotonic()
+        if now - self.__last_head_command < self.__head_command_period:
+            return
+        magnitude = abs(axis)
+        delta = max(
+            1,
+            round(
+                self.__head_delta
+                * (magnitude - self.__axis_thr)
+                / (1.0 - self.__axis_thr)
+            ),
+        )
+        self.__car.turn_head(delta if axis < 0 else -delta, lazy=True)
+        self.__last_head_command = now
 
     def __handle_terminal_input(self) -> None:
         print("Options:")
@@ -439,7 +489,11 @@ class GameEngine:
             self.__car.set_mode(user_choice)
 
     def release_resources(self):
+        self.__vision_stop.set()
+        if self.__vision_thread is not None:
+            self.__vision_thread.join(timeout=2)
         self.__car.disconnect()
+        self.__controller_manager.close()
 
 
 def main() -> None:
@@ -485,6 +539,11 @@ def main() -> None:
         help="Minimum cosine similarity for a known identity.",
     )
     parser.add_argument(
+        "--no-person-detection",
+        action="store_true",
+        help="Start quickly without YOLO/identity recognition.",
+    )
+    parser.add_argument(
         "-v",
         "--version",
         dest="version_requested",
@@ -510,6 +569,7 @@ def main() -> None:
         persons_dir=args.persons_dir,
         detections_dir=args.detections_dir,
         identity_threshold=args.identity_threshold,
+        person_detection=not args.no_person_detection,
     ) as engine:
         engine.run()
 
