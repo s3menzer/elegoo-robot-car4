@@ -62,6 +62,8 @@ static bool read_frame(WiFiClient &client, String &buf) {
 static void socket_server_task() {
   WiFiClient client = server.available();
   if (!client) return;
+  client.setNoDelay(true);
+  client.setTimeout(10);
   Serial.println("[Client connected]");
   // Discard bytes left over from boot/factory traffic.  Only complete
   // brace-delimited UNO protocol frames are forwarded to the PC.

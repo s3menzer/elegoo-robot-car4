@@ -15,6 +15,8 @@ class PersonFollower:
     __center: np.ndarray
     __horizontal_threshold: float
     __distance_threshold: float
+    __turn_speed: int = 75
+    __forward_speed: int = 255
 
     def __init__(self, car: Car, frame_shape_hw: np.ndarray) -> None:
         """
@@ -50,13 +52,13 @@ class PersonFollower:
             norm_box_area = np.prod(result.boxes.xywhn[0].cpu().numpy()[2:])
             if abs(displacement[0]) < self.__horizontal_threshold:
                 if norm_box_area < self.__distance_threshold:
-                    self.__car.forward(speed=150, lazy=True)
+                    self.__car.forward(speed=self.__forward_speed, lazy=True)
                 else:
                     self.__car.stop(lazy=True)
             elif displacement[0] > 0:
-                self.__car.right(lazy=True)
+                self.__car.right(speed=self.__turn_speed, lazy=True)
             else:
-                self.__car.left(lazy=True)
+                self.__car.left(speed=self.__turn_speed, lazy=True)
         else:
             self.__car.stop(lazy=True)
         self.__car.move()

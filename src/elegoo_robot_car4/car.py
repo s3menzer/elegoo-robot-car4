@@ -2,6 +2,7 @@
 import json
 import re
 import socket
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
@@ -70,6 +71,10 @@ class Car(AbstractContextManager):
     __g_offsets: np.ndarray
     __capture_endpoint: str
     __socket: socket.socket
+    __http: req.Session
+    __ip: str
+    __port: int
+    __last_wire_command: bytes | None
     __tracking_model: Model | None
 
     # Ultrasonic regression coefficients for sensor -> real measurement
@@ -98,20 +103,20 @@ class Car(AbstractContextManager):
         self.__state = "stop"
         self.log = log
         self.__dry_run = dry_run
+        self.__ip = ip
+        self.__port = port
+        self.__last_wire_command = None
         self.__cmd_queue = deque()
         self.__recv_msg_queue = ""
         self.__head_servo_angle = 90
         self.__a_offsets = np.zeros(3)
         self.__g_offsets = np.zeros(3)
         self.__capture_endpoint = f"http://{ip}/capture"
+        self.__http = req.Session()
         self.__tracking_model = None
         self.__vision_tracking_on = False
         if not dry_run:
-            self.__socket = socket.socket()
-            # Set a timeout of 2 seconds for all the blocking operations on
-            # this socket
-            self.__socket.settimeout(2)
-            self.__socket.connect((ip, port))
+            self.__connect_socket()
             self.__compute_mpu_offsets()
             self.set_head_angle()
 
@@ -170,6 +175,34 @@ class Car(AbstractContextManager):
         """
         with suppress(BaseException):
             self.__socket.close()
+        self.__http.close()
+
+    def __connect_socket(self) -> None:
+        """Open the control socket with low-latency TCP settings."""
+        self.__socket = socket.create_connection((self.__ip, self.__port), 2)
+        self.__socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.__socket.settimeout(2)
+
+    def __reconnect_socket(self, attempts: int = 5) -> None:
+        """Reconnect after the ESP32 or Wi-Fi link has disappeared."""
+        last_error = None
+        with suppress(BaseException):
+            self.__socket.close()
+        for attempt in range(attempts):
+            try:
+                self.__connect_socket()
+                if self.log:
+                    print("Control connection restored")
+                return
+            except OSError as error:
+                last_error = error
+                if self.log:
+                    print(
+                        f"Reconnect attempt {attempt + 1}/{attempts} failed: "
+                        f"{error}"
+                    )
+                time.sleep(min(0.2 * (attempt + 1), 1.0))
+        raise ConnectionError("Unable to reconnect to the robot") from last_error
 
     def capture(self) -> np.ndarray:
         """
@@ -181,9 +214,20 @@ class Car(AbstractContextManager):
         """
         if self.__dry_run:
             return np.array([])
-        r = req.get(self.__capture_endpoint)
-        frame = np.asarray(bytearray(r.content), dtype=np.int8)
-        return cv.imdecode(frame, cv.IMREAD_UNCHANGED)
+        last_error = None
+        for attempt in range(10):
+            try:
+                r = self.__http.get(self.__capture_endpoint, timeout=2)
+                r.raise_for_status()
+                frame = np.frombuffer(r.content, dtype=np.uint8)
+                decoded = cv.imdecode(frame, cv.IMREAD_UNCHANGED)
+                if decoded is None:
+                    raise ValueError("camera returned an invalid JPEG")
+                return decoded
+            except (req.RequestException, OSError, ValueError) as error:
+                last_error = error
+                time.sleep(min(0.15 * (attempt + 1), 0.75))
+        raise ConnectionError("Unable to read the robot camera") from last_error
 
     def track(self, frame: np.ndarray, **kwargs) -> list[Results]:
         """
@@ -746,8 +790,13 @@ class Car(AbstractContextManager):
 
     def __send_cmd(self, cmd_data: dict) -> None:
         json_cmd = json.dumps(cmd_data).encode()
+        self.__last_wire_command = json_cmd
         if not self.__dry_run:
-            self.__socket.sendall(json_cmd)
+            try:
+                self.__socket.sendall(json_cmd)
+            except OSError:
+                self.__reconnect_socket()
+                self.__socket.sendall(json_cmd)
         if self.log:  # pragma: no cover
             print(f"Sent command: {json_cmd}")
 
@@ -757,7 +806,18 @@ class Car(AbstractContextManager):
         pattern = re.compile(expected_confirmation)
         m = pattern.search(self.__recv_msg_queue)
         while not m:
-            self.__recv_msg_queue += self.__socket.recv(4096).decode()
+            try:
+                self.__recv_msg_queue += self.__socket.recv(4096).decode(
+                    errors="ignore"
+                )
+            except (OSError, socket.timeout):
+                self.__reconnect_socket()
+                # Requests and commands use unique IDs. Resending the last
+                # request is safe and lets the UNO produce the confirmation
+                # again after a dropped TCP connection.
+                if self.__last_wire_command is not None:
+                    self.__socket.sendall(self.__last_wire_command)
+                continue
             # Remove all received {Heartbeat} messages
             self.__recv_msg_queue = self.__heartbeat_re.sub(
                 "", self.__recv_msg_queue
@@ -774,8 +834,16 @@ class Car(AbstractContextManager):
         if lazy:
             self.__cmd_queue += [cmd]
             return
-        self.__send_cmd(cmd)
         new_state = cmd["H"]
+        state_key = new_state
+        if "D2" in cmd:
+            state_key += f"_{cmd['D2']}"
+        # Avoid repeatedly sending the same fire-and-forget command. This is
+        # particularly important because the GUI loop runs at camera speed.
+        if state_key == self.__state and new_state in self.__no_response_cmds:
+            return
+        self.__send_cmd(cmd)
         wait_for_confirmation = new_state not in self.__no_response_cmds
         if wait_for_confirmation:
             self.__recv_until_confirmation("{" + new_state + "_ok}")
+        self.__state = state_key

@@ -3,6 +3,7 @@
 import argparse
 import functools as fun
 import sys
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,8 +33,11 @@ else:
 class GameEngine:
     __joysticks: dict[int, pg.joystick.JoystickType]
     __head_delta: int = 10
-    __min_speed: int = 50
-    __max_speed: int = 200
+    # The original defaults were 50..200.  Triple the lower speed while
+    # respecting the UNO/PWM maximum of 255.
+    __min_speed: int = 150
+    __turn_speed: int = 75
+    __max_speed: int = 255
     __dry_run: bool
     __dry_run_size: tuple[int, int] = (400, 200)
     __autonomous_mode: bool
@@ -41,8 +45,8 @@ class GameEngine:
     __key_to_move_cmd: dict[int, Callable[[Car], Any]] = {
         pg.K_UP: fun.partial(Car.forward, speed=__min_speed, lazy=True),
         pg.K_DOWN: fun.partial(Car.backward, speed=__min_speed, lazy=True),
-        pg.K_LEFT: fun.partial(Car.left, speed=__min_speed, lazy=True),
-        pg.K_RIGHT: fun.partial(Car.right, speed=__min_speed, lazy=True),
+        pg.K_LEFT: fun.partial(Car.left, speed=__turn_speed, lazy=True),
+        pg.K_RIGHT: fun.partial(Car.right, speed=__turn_speed, lazy=True),
         pg.K_a: fun.partial(Car.turn_head, delta=__head_delta, lazy=True),
         pg.K_d: fun.partial(Car.turn_head, delta=-__head_delta, lazy=True),
         pg.K_s: fun.partial(Car.set_head_angle, lazy=True),
@@ -57,6 +61,9 @@ class GameEngine:
 
     __person_follower: PersonFollower
     __run_person_follower: bool
+    __frame_number: int
+    __vision_interval: int = 3
+    __ground_check_period: float = 0.2
 
     def __init__(
         self,
@@ -82,8 +89,12 @@ class GameEngine:
         self.__dry_run = dry_run
         self.__autonomous_mode = False
         self.__run_person_follower = False
+        self.__frame_number = 0
+        self.__last_ground_check = 0.0
+        self.__far_from_ground = False
         self.__car = Car(ip=robot_ip, log=log, dry_run=dry_run)
         self.__last_track_results = []
+        self.__identity_cache: dict[int, tuple[str, float]] = {}
         # capture shape (height, width), OpenCV format
         capture_shape = np.array(
             self.__dry_run_size if dry_run else self.__car.capture().shape[:2]
@@ -146,37 +157,49 @@ class GameEngine:
 
     def __process_frame(self, frame: np.ndarray) -> np.ndarray:
         if self.__car.vision_tracking_is_on:
-            self.__last_track_results = self.__car.track(
-                frame,
-                classes=[0],
-                conf=0.5,
-                max_det=2,
-                verbose=False,
-                persist=True,
-            )
+            self.__frame_number += 1
+            run_vision = self.__frame_number % self.__vision_interval == 0
+            if run_vision:
+                self.__last_track_results = self.__car.track(
+                    frame,
+                    classes=[0],
+                    conf=0.5,
+                    imgsz=416,
+                    max_det=2,
+                    verbose=False,
+                    persist=True,
+                )
             for result in self.__last_track_results:
                 frame = result.plot(img=frame, labels=False)
-                for box in result.boxes:
+                for box_index, box in enumerate(result.boxes):
                     x1, y1, x2, y2 = (
                         box.xyxy[0].cpu().numpy().astype(int).tolist()
                     )
                     x1, y1 = max(0, x1), max(0, y1)
                     x2, y2 = min(frame.shape[1], x2), min(frame.shape[0], y2)
                     crop = frame[y1:y2, x1:x2]
-                    name, similarity = self.__identity.identify(crop)
-                    self.__detection_number += 1
-                    # Keep only unknown detections for later labelling. Known
-                    # people are not written to disk.
-                    if name == "Unknown":
-                        output_dir = self.__detections_dir / name
-                        output_dir.mkdir(parents=True, exist_ok=True)
-                        cv.imwrite(
-                            str(
-                                output_dir
-                                / f"person_{self.__detection_number:08d}.jpg"
-                            ),
-                            crop,
-                        )
+                    track_id = (
+                        int(box.id[0])
+                        if box.id is not None and len(box.id)
+                        else box_index
+                    )
+                    cache_key = track_id
+                    if run_vision or cache_key not in self.__identity_cache:
+                        name, similarity = self.__identity.identify(crop)
+                        self.__identity_cache[cache_key] = (name, similarity)
+                        if name == "Unknown":
+                            self.__detection_number += 1
+                            output_dir = self.__detections_dir / name
+                            output_dir.mkdir(parents=True, exist_ok=True)
+                            cv.imwrite(
+                                str(
+                                    output_dir
+                                    / f"person_{self.__detection_number:08d}.jpg"
+                                ),
+                                crop,
+                            )
+                    else:
+                        name, similarity = self.__identity_cache[cache_key]
                     color = (0, 255, 0) if name != "Unknown" else (0, 215, 255)
                     confidence = float(box.conf[0])
                     label = f"{name} ({confidence:.2f})"
@@ -210,7 +233,11 @@ class GameEngine:
             if any([e.type == pg.QUIT for e in events]):
                 break
 
-            if self.__car.is_far_from_the_ground():
+            now = time.monotonic()
+            if now - self.__last_ground_check >= self.__ground_check_period:
+                self.__far_from_ground = self.__car.is_far_from_the_ground()
+                self.__last_ground_check = now
+            if self.__far_from_ground:
                 self.__car.stop()
                 continue
 
@@ -320,10 +347,14 @@ class GameEngine:
 
             if num_hats > 0:
                 if hat[0] < 0:
-                    self.__car.left(speed=cur_speed, lazy=True)
+                    self.__car.left(
+                        speed=min(cur_speed, self.__turn_speed), lazy=True
+                    )
                     return move_command_received
                 if hat[0] > 0:
-                    self.__car.right(speed=cur_speed, lazy=True)
+                    self.__car.right(
+                        speed=min(cur_speed, self.__turn_speed), lazy=True
+                    )
                     return move_command_received
                 if hat[1] > 0:
                     self.__car.forward(speed=cur_speed, lazy=True)
